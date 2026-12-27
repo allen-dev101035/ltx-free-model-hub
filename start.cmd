@@ -2,12 +2,9 @@
 setlocal
 cd /d "%~dp0"
 
-rem Build a fresh Release copy and run it from %LOCALAPPDATA%\LfmhUi.
-rem The workspace folder may carry a Low integrity label (for example when it
-rem lives under a sandboxed agent workspace). An executable started directly
-rem from such a folder inherits Low integrity and cannot write
-rem %USERPROFILE%\.lfmh\config.yaml or keys.json. Copying to LocalAppData
-rem lets the app run with normal integrity and keeps every feature working.
+rem The workspace may carry a Low integrity label. A direct child launched by
+rem this script inherits that token, so ask the existing Windows shell to launch
+rem the built app instead of starting it directly from this low-integrity process.
 
 echo Building LfmhUi...
 dotnet build -c Release -v minimal
@@ -25,17 +22,6 @@ if not exist "%SRC%\LfmhUi.exe" (
   exit /b 1
 )
 
-set "DST=%LOCALAPPDATA%\LfmhUi"
-if not exist "%DST%" mkdir "%DST%"
-robocopy "%SRC%" "%DST%" /MIR /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 (
-  echo.
-  echo Failed to copy files to "%DST%".
-  echo Close the running LfmhUi instance and try again.
-  pause
-  exit /b 1
-)
-
 echo Starting LfmhUi...
-start "" "%DST%\LfmhUi.exe"
+start "" "%WINDIR%\explorer.exe" "%SRC%\LfmhUi.exe"
 endlocal

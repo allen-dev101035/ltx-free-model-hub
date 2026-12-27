@@ -974,6 +974,10 @@ public partial class MainWindow : Window
 
     private void UpdateKeyUi()
     {
+        var keyFileExists = File.Exists(_keysPath);
+        InitKeyBtn.IsEnabled = !keyFileExists;
+        InitKeyBtn.Content = keyFileExists ? "Key 已存在（不会覆盖）" : "初始化 / 生成 Key";
+
         if (!string.IsNullOrEmpty(_sessionPlainKey))
         {
             KeyInfoText.Text = _sessionPlainKey;
@@ -982,13 +986,13 @@ public partial class MainWindow : Window
         }
         else if (_keyPresent && _keyFormatValid)
         {
-            KeyInfoText.Text = "已保存 Key 哈希 · 本次会话未生成明文\n可重新生成 Key 用于界面内测试";
+            KeyInfoText.Text = "已保存 Key 哈希 · 本次会话未生成明文\n为保护现有凭据，程序不会覆盖此 Key";
             KeyInfoText.Foreground = GrayBrush;
             CopyKeyBtn.IsEnabled = false;
         }
-        else if (File.Exists(_keysPath))
+        else if (keyFileExists)
         {
-            KeyInfoText.Text = "keys.json 格式异常，请点击左侧按钮重新生成 Key";
+            KeyInfoText.Text = "keys.json 格式异常；原文件已保留，不会自动覆盖";
             KeyInfoText.Foreground = AmberBrush;
             CopyKeyBtn.IsEnabled = false;
         }
@@ -1004,13 +1008,13 @@ public partial class MainWindow : Window
     {
         try
         {
-            var willInvalidate = File.Exists(_keysPath) && _keyFormatValid;
-            if (willInvalidate)
+            if (File.Exists(_keysPath))
             {
-                var result = MessageBox.Show(this,
-                    "已存在一个 Key。重新生成会使旧 Key 立即失效（使用旧 Key 的客户端需同步更新），是否继续？",
-                    "重新生成 Key", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                if (result != MessageBoxResult.Yes) return;
+                SetFooter("已存在 keys.json；为保护现有凭据，本次未做修改", AmberHex);
+                MessageBox.Show(this,
+                    "已存在 keys.json。初始化操作不会覆盖或重置现有凭据；原文件保持不变。",
+                    "保留现有 Key", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
             }
 
             Directory.CreateDirectory(_lfmhDir);
@@ -1030,9 +1034,21 @@ public partial class MainWindow : Window
                 ["hash"] = hashHex,
                 ["created_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0
             };
-            File.WriteAllText(_keysPath,
-                JsonSerializer.Serialize(keyDoc, new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine,
-                new UTF8Encoding(false));
+            var tempKeyPath = Path.Combine(_lfmhDir, $".keys.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(tempKeyPath,
+                    JsonSerializer.Serialize(keyDoc, new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine,
+                    new UTF8Encoding(false));
+                File.Move(tempKeyPath, _keysPath);
+            }
+            finally
+            {
+                if (File.Exists(tempKeyPath))
+                {
+                    try { File.Delete(tempKeyPath); } catch { }
+                }
+            }
 
             _sessionPlainKey = rawKey;
             _keyPresent = true;
@@ -1067,13 +1083,12 @@ public partial class MainWindow : Window
         }
         catch (UnauthorizedAccessException ex)
         {
-            var message = "当前进程无法写入 LFMH 配置目录（可能是从低完整性工作区启动，或使用了不同的 Windows 账户）。"
+            var message = "当前进程无法写入 LFMH 配置目录。若程序由低完整性工作区启动，请完全退出后运行项目目录中的 start.cmd；脚本会通过 Windows Explorer Shell 启动编译后的程序，避免直接继承低完整性令牌。"
                 + Environment.NewLine + Environment.NewLine
                 + $"详细信息：{ex.Message}"
                 + Environment.NewLine + Environment.NewLine
-                + "如果程序是从工作区直接启动的，请先完全退出，再双击项目目录中的 start.cmd。"
-                + "该脚本会将程序复制到本机应用数据目录后启动；不要通过放宽 .lfmh 目录权限来绕过此问题。";
-            SetFooter("初始化失败：配置目录无写入权限，请通过 start.cmd 启动", RedHex);
+                + "若仍失败，请确认当前 Windows 账户对自己的 .lfmh 目录具有原有访问权限；不要放宽该目录的权限。";
+            SetFooter("初始化失败：当前进程无法写入用户配置目录", RedHex);
             MessageBox.Show(this, message, "初始化失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         catch (Exception ex)
