@@ -1,0 +1,10 @@
+bin/
+obj/
+publish/
+artifacts/
+*.zip
+.vs/
+.idea/
+*.user
+*.suo
+.lfmh/
