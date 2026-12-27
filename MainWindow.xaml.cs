@@ -1152,7 +1152,8 @@ public partial class MainWindow : Window
             SetFooter($"检测到已有 lfmh 网关在运行（端口 {_port}，非本界面启动），无法从界面停止", AmberHex);
             return;
         }
-        if (_gatewayKind == GatewayKind.Foreign)
+        var occupiedPort = _port;
+        if (_gatewayKind == GatewayKind.Foreign || await IsPortListeningAsync(_port))
         {
             var free = FindFreePort(_port);
             if (free == null)
@@ -1160,7 +1161,6 @@ public partial class MainWindow : Window
                 SetFooter($"端口 {_port} 被其他程序占用，且未找到其他可用端口", RedHex);
                 return;
             }
-            var occupiedPort = _port;
             if (!await ApplyPortAsync(free.Value, warnIfOccupied: false))
                 return;
             if (_gatewayKind != GatewayKind.None)
@@ -1173,12 +1173,6 @@ public partial class MainWindow : Window
         if (!File.Exists(_configPath))
         {
             SetFooter("未找到配置，请先点击“初始化 / 生成 Key”", AmberHex);
-            return;
-        }
-        if (await IsPortListeningAsync(_port))
-        {
-            SetFooter($"端口 {_port} 已被占用，无法启动本地网关", RedHex);
-            await UpdateGatewayStateAsync();
             return;
         }
         if (!TryResolveLfmh(out var file, out var argsPrefix, out var error))
