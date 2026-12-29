@@ -17,8 +17,11 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Navigation;
 using System.Windows.Threading;
 using Microsoft.Data.Sqlite;
+using Microsoft.Win32;
 
 namespace LfmhUi;
 
@@ -55,6 +58,7 @@ public partial class MainWindow : Window
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
     private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(2) };
+    private static readonly HttpClient ImageHttp = new() { Timeout = TimeSpan.FromMinutes(3) };
 
     private readonly string _lfmhDir;
     private readonly string _configPath;
@@ -73,6 +77,9 @@ public partial class MainWindow : Window
     private bool _configDirty;
     private bool _suppressDirty;
     private bool _testing;
+    private bool _generatingImage;
+    private byte[]? _generatedImageBytes;
+    private string? _generatedImageContentType;
     private int _port = 18900;
     private string _host = "127.0.0.1";
     private string _defaultRoute = "combo:free";
@@ -1872,6 +1879,209 @@ public partial class MainWindow : Window
     }
 
     // ------------------------------------------------------------------
+    // Free image generation
+    // ------------------------------------------------------------------
+
+    private async void OnGenerateImageClick(object sender, RoutedEventArgs e)
+    {
+        var prompt = ImagePromptBox.Text.Trim();
+        if (prompt.Length == 0)
+        {
+            ImageGenerationStatusText.Text = "请先输入图片描述。";
+            ImageGenerationStatusText.Foreground = AmberBrush;
+            ImagePromptBox.Focus();
+            return;
+        }
+
+        if (_generatingImage) return;
+
+        _generatingImage = true;
+        GenerateImageButton.IsEnabled = false;
+        SaveImageButton.IsEnabled = false;
+        ImageGenerationStatusText.Text = "正在生成。提示词将发送给 Pollinations，免费服务可能需要等待……";
+        ImageGenerationStatusText.Foreground = GrayBrush;
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            var uri = new Uri(
+                "https://image.pollinations.ai/prompt/" + Uri.EscapeDataString(prompt) +
+                "?width=768&height=768");
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("image/*"));
+            using var response = await ImageHttp.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                ImageGenerationStatusText.Text =
+                    "已达到免费服务的频率限制：每个 IP 约 45 秒可生成一张，请稍后再试。";
+                ImageGenerationStatusText.Foreground = AmberBrush;
+                return;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                ImageGenerationStatusText.Text =
+                    $"图片服务返回错误（HTTP {(int)response.StatusCode} {response.ReasonPhrase}）。请稍后重试。";
+                ImageGenerationStatusText.Foreground = RedBrush;
+                return;
+            }
+
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (mediaType == null || !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            {
+                ImageGenerationStatusText.Text =
+                    "图片服务未返回有效图片。免费服务可能暂时不可用，请稍后重试。";
+                ImageGenerationStatusText.Foreground = RedBrush;
+                return;
+            }
+
+            const int maximumImageSize = 25 * 1024 * 1024;
+            if (response.Content.Headers.ContentLength is > maximumImageSize)
+            {
+                ImageGenerationStatusText.Text = "返回图片文件过大，已停止加载。";
+                ImageGenerationStatusText.Foreground = RedBrush;
+                return;
+            }
+
+            await using var responseStream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            using var imageBuffer = new MemoryStream();
+            var buffer = new byte[81920];
+            int bytesRead;
+            while ((bytesRead = await responseStream.ReadAsync(buffer.AsMemory(), timeout.Token)) > 0)
+            {
+                if (imageBuffer.Length + bytesRead > maximumImageSize)
+                {
+                    ImageGenerationStatusText.Text = "返回图片文件超过 25 MB，已停止加载。";
+                    ImageGenerationStatusText.Foreground = RedBrush;
+                    return;
+                }
+                await imageBuffer.WriteAsync(buffer.AsMemory(0, bytesRead), timeout.Token);
+            }
+
+            var imageBytes = imageBuffer.ToArray();
+            if (imageBytes.Length == 0)
+            {
+                ImageGenerationStatusText.Text = "图片服务返回了空文件，请稍后重试。";
+                ImageGenerationStatusText.Foreground = RedBrush;
+                return;
+            }
+
+            var bitmap = new BitmapImage();
+            using (var stream = new MemoryStream(imageBytes, writable: false))
+            {
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.StreamSource = stream;
+                bitmap.EndInit();
+                bitmap.Freeze();
+            }
+
+            _generatedImageBytes = imageBytes;
+            _generatedImageContentType = mediaType;
+            GeneratedImage.Source = bitmap;
+            ImagePlaceholderText.Visibility = Visibility.Collapsed;
+            SaveImageButton.IsEnabled = true;
+            ImageGenerationStatusText.Text =
+                $"生成完成 · {bitmap.PixelWidth} × {bitmap.PixelHeight} · 选择“另存为图片”保存到本机";
+            ImageGenerationStatusText.Foreground = GreenBrush;
+            SetFooter("免费图片已生成；图片仅保留在当前会话中", GreenHex);
+        }
+        catch (TaskCanceledException)
+        {
+            ImageGenerationStatusText.Text = "图片请求超时或已取消，请检查网络后稍后重试。";
+            ImageGenerationStatusText.Foreground = RedBrush;
+        }
+        catch (HttpRequestException ex)
+        {
+            ImageGenerationStatusText.Text = "无法连接 Pollinations 图片服务：" + TrimForHint(ex.Message);
+            ImageGenerationStatusText.Foreground = RedBrush;
+        }
+        catch (NotSupportedException ex)
+        {
+            ImageGenerationStatusText.Text = "收到的图片格式无法显示：" + TrimForHint(ex.Message);
+            ImageGenerationStatusText.Foreground = RedBrush;
+        }
+        catch (IOException ex)
+        {
+            ImageGenerationStatusText.Text = "读取图片响应失败：" + TrimForHint(ex.Message);
+            ImageGenerationStatusText.Foreground = RedBrush;
+        }
+        catch (FormatException ex)
+        {
+            ImageGenerationStatusText.Text = "图片响应格式无效：" + TrimForHint(ex.Message);
+            ImageGenerationStatusText.Foreground = RedBrush;
+        }
+        finally
+        {
+            _generatingImage = false;
+            GenerateImageButton.IsEnabled = true;
+            SaveImageButton.IsEnabled = _generatedImageBytes is { Length: > 0 };
+        }
+    }
+
+    private void OnSaveImageClick(object sender, RoutedEventArgs e)
+    {
+        if (_generatedImageBytes is not { Length: > 0 } imageBytes) return;
+
+        var extension = _generatedImageContentType?.ToLowerInvariant() switch
+        {
+            "image/png" => ".png",
+            "image/webp" => ".webp",
+            "image/jpeg" => ".jpg",
+            _ => ".img"
+        };
+        var filter = extension switch
+        {
+            ".png" => "PNG 图片 (*.png)|*.png",
+            ".webp" => "WebP 图片 (*.webp)|*.webp",
+            ".jpg" => "JPEG 图片 (*.jpg)|*.jpg",
+            _ => "图片文件 (*.*)|*.*"
+        };
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "保存生成的图片",
+            FileName = "lfmh-image-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + extension,
+            DefaultExt = extension,
+            Filter = filter,
+            AddExtension = true
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            File.WriteAllBytes(dialog.FileName, imageBytes);
+            ImageGenerationStatusText.Text = "图片已保存到：" + dialog.FileName;
+            ImageGenerationStatusText.Foreground = GreenBrush;
+            SetFooter("图片已保存到本机", GreenHex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ImageGenerationStatusText.Text = "保存图片失败：" + TrimForHint(ex.Message);
+            ImageGenerationStatusText.Foreground = RedBrush;
+        }
+    }
+
+    private void OnImageProviderLinkClick(object sender, RequestNavigateEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (InvalidOperationException ex)
+        {
+            SetFooter("无法打开 Pollinations 官网：" + ex.Message, RedHex);
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            SetFooter("无法打开 Pollinations 官网：" + ex.Message, RedHex);
+        }
+        e.Handled = true;
+    }
+
+    // ------------------------------------------------------------------
     // Navigation
     // ------------------------------------------------------------------
 
@@ -1887,6 +2097,7 @@ public partial class MainWindow : Window
         OverviewScroll.Visibility = view == "overview" ? Visibility.Visible : Visibility.Collapsed;
         ModelsPanel.Visibility = view == "models" ? Visibility.Visible : Visibility.Collapsed;
         TestPanel.Visibility = view == "test" ? Visibility.Visible : Visibility.Collapsed;
+        ImagePanel.Visibility = view == "image" ? Visibility.Visible : Visibility.Collapsed;
         UpstreamsPanel.Visibility = view == "upstreams" ? Visibility.Visible : Visibility.Collapsed;
         UsagePanel.Visibility = view == "usage" ? Visibility.Visible : Visibility.Collapsed;
 
@@ -1901,6 +2112,11 @@ public partial class MainWindow : Window
                 BreadcrumbText.Text = "工作空间 › 路由测试";
                 ViewTitleText.Text = "路由测试";
                 ViewSubtitleText.Text = "发送一次最小请求，验证本地网关或上游路由链路。";
+                break;
+            case "image":
+                BreadcrumbText.Text = "工作空间 › 图片生成";
+                ViewTitleText.Text = "图片生成";
+                ViewSubtitleText.Text = "使用 Pollinations 免费 Sana 模型生成图片；无需 API Key。";
                 break;
             case "upstreams":
                 BreadcrumbText.Text = "工作空间 › 上游开关";
