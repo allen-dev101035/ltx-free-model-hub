@@ -4,22 +4,22 @@
              StartupUri="MainWindow.xaml">
     <Application.Resources>
         <!-- Palette -->
-        <SolidColorBrush x:Key="BgAppBrush" Color="#08080A"/>
-        <SolidColorBrush x:Key="BgSidebarBrush" Color="#0D0D10"/>
-        <SolidColorBrush x:Key="BgPanelBrush" Color="#121216"/>
-        <SolidColorBrush x:Key="BgCardBrush" Color="#15151A"/>
-        <SolidColorBrush x:Key="BgCardHoverBrush" Color="#1A1A21"/>
-        <SolidColorBrush x:Key="BgInputBrush" Color="#0E0E12"/>
-        <SolidColorBrush x:Key="BgHoverBrush" Color="#1D1D25"/>
-        <SolidColorBrush x:Key="LineSoftBrush" Color="#24242C"/>
-        <SolidColorBrush x:Key="LineStrongBrush" Color="#32323D"/>
+        <SolidColorBrush x:Key="BgAppBrush" Color="#070B14"/>
+        <SolidColorBrush x:Key="BgSidebarBrush" Color="#0A1020"/>
+        <SolidColorBrush x:Key="BgPanelBrush" Color="#0E1628"/>
+        <SolidColorBrush x:Key="BgCardBrush" Color="#111B30"/>
+        <SolidColorBrush x:Key="BgCardHoverBrush" Color="#17243B"/>
+        <SolidColorBrush x:Key="BgInputBrush" Color="#0A1222"/>
+        <SolidColorBrush x:Key="BgHoverBrush" Color="#192740"/>
+        <SolidColorBrush x:Key="LineSoftBrush" Color="#1D2B45"/>
+        <SolidColorBrush x:Key="LineStrongBrush" Color="#2B3D5C"/>
         <SolidColorBrush x:Key="TextMainBrush" Color="#F4F4F5"/>
-        <SolidColorBrush x:Key="TextSubBrush" Color="#A1A1AA"/>
-        <SolidColorBrush x:Key="TextDimBrush" Color="#71717A"/>
-        <SolidColorBrush x:Key="AccentBrush" Color="#22C55E"/>
-        <SolidColorBrush x:Key="AccentHoverBrush" Color="#2DD66A"/>
-        <SolidColorBrush x:Key="AccentPressBrush" Color="#16A34A"/>
-        <SolidColorBrush x:Key="AccentInkBrush" Color="#052E16"/>
+        <SolidColorBrush x:Key="TextSubBrush" Color="#A7B4CA"/>
+        <SolidColorBrush x:Key="TextDimBrush" Color="#71809A"/>
+        <SolidColorBrush x:Key="AccentBrush" Color="#3B82F6"/>
+        <SolidColorBrush x:Key="AccentHoverBrush" Color="#60A5FA"/>
+        <SolidColorBrush x:Key="AccentPressBrush" Color="#2563EB"/>
+        <SolidColorBrush x:Key="AccentInkBrush" Color="#071426"/>
         <SolidColorBrush x:Key="DangerBrush" Color="#F87171"/>
         <SolidColorBrush x:Key="WarnBrush" Color="#FBBF24"/>
 
@@ -60,7 +60,7 @@
                                 <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource LineStrongBrush}"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#14141A"/>
+                                <Setter TargetName="Bd" Property="Background" Value="#101A2D"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.45"/>
@@ -205,7 +205,7 @@
                                 <Setter Property="Foreground" Value="{StaticResource TextMainBrush}"/>
                             </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#16241D"/>
+                                <Setter TargetName="Bd" Property="Background" Value="#122441"/>
                                 <Setter TargetName="Bar" Property="Background" Value="{StaticResource AccentBrush}"/>
                                 <Setter Property="Foreground" Value="{StaticResource TextMainBrush}"/>
                                 <Setter Property="FontWeight" Value="SemiBold"/>
@@ -221,8 +221,8 @@
             <Setter Property="Background">
                 <Setter.Value>
                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                        <GradientStop Color="#18181F" Offset="0"/>
-                        <GradientStop Color="#131318" Offset="1"/>
+                        <GradientStop Color="#15223A" Offset="0"/>
+                        <GradientStop Color="#101827" Offset="1"/>
                     </LinearGradientBrush>
                 </Setter.Value>
             </Setter>
@@ -394,7 +394,7 @@
                     <Setter Property="Background" Value="{StaticResource BgHoverBrush}"/>
                 </Trigger>
                 <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="#1B2A22"/>
+                    <Setter Property="Background" Value="#172944"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
