@@ -18,10 +18,9 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using System.Windows.Navigation;
+using MediaBrush = System.Windows.Media.Brush;
 using System.Windows.Threading;
 using Microsoft.Data.Sqlite;
-using Microsoft.Win32;
 
 namespace LfmhUi;
 
@@ -29,19 +28,19 @@ public partial class MainWindow : Window
 {
     private enum GatewayKind { None, Lfmh, Foreign }
 
-    private const string GreenHex = "#4ADE80";
+    private const string BlueHex = "#60A5FA";
     private const string RedHex = "#F87171";
     private const string AmberHex = "#FBBF24";
     private const string GrayHex = "#A1A1AA";
     private const string StopHex = "#71717A";
 
-    private static readonly Brush GreenBrush = HexBrush(GreenHex);
-    private static readonly Brush RedBrush = HexBrush(RedHex);
-    private static readonly Brush AmberBrush = HexBrush(AmberHex);
-    private static readonly Brush GrayBrush = HexBrush(GrayHex);
-    private static readonly Brush AvailableBgBrush = HexBrush("#163B26");
-    private static readonly Brush DisabledBgBrush = HexBrush("#23232B");
-    private static readonly Brush DisabledFgBrush = HexBrush("#8A8A96");
+    private static readonly MediaBrush BlueBrush = HexBrush(BlueHex);
+    private static readonly MediaBrush RedBrush = HexBrush(RedHex);
+    private static readonly MediaBrush AmberBrush = HexBrush(AmberHex);
+    private static readonly MediaBrush GrayBrush = HexBrush(GrayHex);
+    private static readonly MediaBrush AvailableBgBrush = HexBrush("#16304F");
+    private static readonly MediaBrush DisabledBgBrush = HexBrush("#23232B");
+    private static readonly MediaBrush DisabledFgBrush = HexBrush("#8A8A96");
 
     private static readonly string[] DefaultFreeCombo =
     {
@@ -58,11 +57,11 @@ public partial class MainWindow : Window
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
     private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(2) };
-    private static readonly HttpClient ImageHttp = new() { Timeout = TimeSpan.FromMinutes(3) };
 
     private readonly string _lfmhDir;
     private readonly string _configPath;
     private readonly string _keysPath;
+    private readonly string _keyPlainPath;
     private readonly string _dbPath;
     private readonly DispatcherTimer _statusTimer = new() { Interval = TimeSpan.FromSeconds(1.2) };
     private readonly Queue<string> _gatewayLog = new();
@@ -77,9 +76,6 @@ public partial class MainWindow : Window
     private bool _configDirty;
     private bool _suppressDirty;
     private bool _testing;
-    private bool _generatingImage;
-    private byte[]? _generatedImageBytes;
-    private string? _generatedImageContentType;
     private int _port = 18900;
     private string _host = "127.0.0.1";
     private string _defaultRoute = "combo:free";
@@ -88,6 +84,18 @@ public partial class MainWindow : Window
     private string? _lastGatewayUiKey;
     private bool _lastFailureShown;
     private string? _lastFailure;
+    private System.Windows.Forms.NotifyIcon? _trayIcon;
+    private System.Windows.Forms.ContextMenuStrip? _trayMenu;
+    private System.Windows.Forms.ToolStripMenuItem? _trayToggleItem;
+    private DispatcherTimer? _autoRestartTimer;
+    private bool _closeToTray = true;
+    private bool _exiting;
+    private bool _stopping;
+    private bool _ownGatewayRunning;
+    private bool _autoRestartInProgress;
+    private int _autoRestartAttempts;
+    private DateTime _autoRestartWindowStart;
+    private LogWindow? _logWindow;
 
     public ObservableCollection<ModelRow> Models { get; } = new();
     public ObservableCollection<UpstreamRow> Upstreams { get; } = new();
@@ -101,6 +109,7 @@ public partial class MainWindow : Window
         _lfmhDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lfmh");
         _configPath = Path.Combine(_lfmhDir, "config.yaml");
         _keysPath = Path.Combine(_lfmhDir, "keys.json");
+        _keyPlainPath = Path.Combine(_lfmhDir, "keys.json.sid");
         _dbPath = Path.Combine(_lfmhDir, "usage.db");
 
         ModelsGrid.ItemsSource = Models;
@@ -134,39 +143,239 @@ public partial class MainWindow : Window
         }
     }
 
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (_exiting || !_closeToTray || _trayIcon == null)
+        {
+            base.OnClosing(e);
+            return;
+        }
+
+        e.Cancel = true;
+        Hide();
+        SetFooter(_gatewayProcess is { HasExited: false }
+            ? "已进入托盘，网关仍在运行；双击托盘图标可恢复"
+            : "已进入托盘；双击托盘图标可恢复", StopHex);
+        UpdateTrayState();
+        AppLog.Log("窗口隐藏到托盘（网关保持运行）");
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _statusTimer.Stop();
+        try { if (_trayIcon != null) _trayIcon.Visible = false; } catch { }
+        try { _trayIcon?.Dispose(); } catch { }
+        _trayIcon = null;
+        _trayMenu = null;
+
         var p = _gatewayProcess;
         _gatewayProcess = null;
         _ownGatewayPort = null;
-        if (p != null)
+        if (p != null && !_stopping)
         {
-            try
-            {
-                if (!p.HasExited) p.Kill(entireProcessTree: true);
-            }
-            catch { }
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
             try { p.Dispose(); } catch { }
         }
+        _ownGatewayRunning = false;
+        try { _autoRestartTimer?.Stop(); } catch { }
+        _autoRestartTimer = null;
+        try { _logWindow?.Close(); } catch { }
         base.OnClosed(e);
     }
 
     private async void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
         _statusTimer.Start();
+        CreateTrayIcon();
         await UpdateGatewayStateAsync();
+
+        // Start the local gateway in the background on first launch (no popup).
+        AppLog.Log($"启动时自动检查网关：进程={_gatewayProcess?.Id.ToString() ?? "无"} 状态={_gatewayKind}");
+        if (_gatewayProcess is null || _gatewayProcess.HasExited)
+        {
+            if (_gatewayKind != GatewayKind.Lfmh)
+            {
+                AppLog.Log("开始自动启动本地网关");
+                var autoStarted = await StartGatewayAsync(manual: false);
+                AppLog.Log($"自动启动结果：{autoStarted}");
+            }
+        }
+    }
+
+    private void CreateTrayIcon()
+    {
+        if (_trayIcon != null) return;
+        try
+        {
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (!File.Exists(iconPath))
+            {
+                iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+            }
+            if (!File.Exists(iconPath))
+            {
+                AppLog.Log("托盘图标文件缺失：" + iconPath);
+                _closeToTray = false;
+                return;
+            }
+
+            _trayIcon = new System.Windows.Forms.NotifyIcon
+            {
+                Icon = new System.Drawing.Icon(iconPath),
+                Visible = true
+            };
+            _trayMenu = new System.Windows.Forms.ContextMenuStrip();
+            var showItem = new System.Windows.Forms.ToolStripMenuItem("打开");
+            _trayToggleItem = new System.Windows.Forms.ToolStripMenuItem("启动本地网关");
+            var logItem = new System.Windows.Forms.ToolStripMenuItem("查看日志");
+            var exitItem = new System.Windows.Forms.ToolStripMenuItem("退出");
+
+            showItem.Click += (_, _) => ShowMainWindow();
+            _trayToggleItem.Click += async (_, _) => await ToggleFromTrayAsync();
+            logItem.Click += (_, _) => OpenLogWindow();
+            exitItem.Click += async (_, _) => await ExitAppAsync();
+
+            _trayMenu.Items.Add(showItem);
+            _trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            _trayMenu.Items.Add(_trayToggleItem);
+            _trayMenu.Items.Add(logItem);
+            _trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            _trayMenu.Items.Add(exitItem);
+            _trayIcon.ContextMenuStrip = _trayMenu;
+            _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
+            _trayIcon.Text = TrayStatusText();
+            _trayIcon.Visible = true;
+
+            AppLog.Log("托盘图标已创建");
+            UpdateTrayState();
+        }
+        catch (Exception ex)
+        {
+            AppLog.LogException("创建托盘图标失败", ex);
+            _trayIcon = null;
+            _trayMenu = null;
+            _trayToggleItem = null;
+            _closeToTray = false;
+        }
+    }
+
+    private void ShowMainWindow()
+    {
+        if (_exiting) return;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        AppLog.Log("主窗口已显示");
+    }
+
+    private string TrayStatusText()
+    {
+        if (_exiting) return "立方米 · 退出中";
+        if (_gatewayProcess is { HasExited: false }) return $"立方米 · 运行中 :{_ownGatewayPort ?? _port}";
+        if (_gatewayKind == GatewayKind.Lfmh && !_ownGatewayRunning) return "立方米 · 外部运行";
+        if (_lastFailure != null) return "立方米 · 启动失败";
+        return "立方米 · 已停止";
+    }
+
+    private void UpdateTrayState()
+    {
+        if (_trayIcon == null) return;
+        _trayIcon.Text = TrayStatusText();
+
+        if (_trayToggleItem != null)
+        {
+            if (_gatewayProcess is { HasExited: false })
+            {
+                _trayToggleItem.Text = "停止本地网关";
+                _trayToggleItem.Enabled = true;
+            }
+            else if (_gatewayKind == GatewayKind.Lfmh && !_ownGatewayRunning)
+            {
+                _trayToggleItem.Text = "外部网关运行中";
+                _trayToggleItem.Enabled = false;
+            }
+            else
+            {
+                _trayToggleItem.Text = _lastFailure != null ? "重新启动本地网关" : "启动本地网关";
+                _trayToggleItem.Enabled = true;
+            }
+        }
+    }
+
+    private async Task ToggleFromTrayAsync()
+    {
+        try
+        {
+            if (_gatewayProcess is { HasExited: false })
+            {
+                await StopGatewayAsync();
+                return;
+            }
+            if (_gatewayKind == GatewayKind.Lfmh && !_ownGatewayRunning)
+            {
+                SetFooter($"检测到外部 lfmh 网关正在运行（127.0.0.1:{_port}），无法从界面停止", AmberHex);
+                AppLog.Log("托盘操作：外部 lfmh 网关运行，无法停止");
+                return;
+            }
+            await StartGatewayAsync(manual: true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.LogException("托盘启动/停止失败", ex);
+            SetFooter("操作失败: " + ex.Message, RedHex);
+        }
+    }
+
+    private async Task ExitAppAsync()
+    {
+        if (_exiting) return;
+        _exiting = true;
+        AppLog.Log("用户请求退出（托盘）");
+        try { if (_trayIcon != null) _trayIcon.Visible = false; } catch { }
+        await StopGatewayAsync();
+        try { _trayIcon?.Dispose(); } catch { }
+        _trayIcon = null;
+        _trayMenu = null;
+        _trayToggleItem = null;
+        System.Windows.Application.Current?.Shutdown();
+    }
+
+    private void OpenLogWindow()
+    {
+        if (_logWindow == null)
+        {
+            _logWindow = new LogWindow();
+            _logWindow.Closed += (_, _) => _logWindow = null;
+        }
+
+        if (_logWindow.WindowState == WindowState.Minimized) _logWindow.WindowState = WindowState.Normal;
+        if (!_logWindow.IsVisible) _logWindow.Show();
+        _logWindow.Activate();
+        _logWindow.RefreshLog();
+    }
+
+    private void OnOpenLogClick(object sender, RoutedEventArgs e) => OpenLogWindow();
+
+    public void TestExitAfter(TimeSpan delay)
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(delay);
+            var app = Application.Current;
+            if (app == null) return;
+            await app.Dispatcher.InvokeAsync(async () => await ExitAppAsync());
+        });
     }
 
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
-    private static Brush HexBrush(string hex)
+    private static MediaBrush HexBrush(string hex)
     {
-        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-        brush.Freeze();
-        return brush;
+        var MediaBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+        MediaBrush.Freeze();
+        return MediaBrush;
     }
 
     private void SetFooter(string text, string? colorHex = null)
@@ -195,53 +404,6 @@ public partial class MainWindow : Window
     {
         var dir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         return Directory.Exists(dir) ? dir : Path.GetTempPath();
-    }
-
-    private static string? FindOnPath(string fileName)
-    {
-        var pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            try
-            {
-                var candidate = Path.Combine(dir.Trim().Trim('"'), fileName);
-                if (File.Exists(candidate)) return candidate;
-            }
-            catch { }
-        }
-        return null;
-    }
-
-    private static bool TryResolveLfmh(out string file, out string argsPrefix, out string error)
-    {
-        var lfmhExe = FindOnPath("lfmh.exe");
-        if (lfmhExe != null)
-        {
-            file = lfmhExe;
-            argsPrefix = "";
-            error = "";
-            return true;
-        }
-        var python = FindOnPath("python.exe");
-        if (python != null)
-        {
-            file = python;
-            argsPrefix = "-m lfmh ";
-            error = "";
-            return true;
-        }
-        var py = FindOnPath("py.exe");
-        if (py != null)
-        {
-            file = py;
-            argsPrefix = "-3 -m lfmh ";
-            error = "";
-            return true;
-        }
-        file = "";
-        argsPrefix = "";
-        error = "未找到 lfmh.exe 或 python.exe，请确认已安装 lfmh 并加入 PATH。";
-        return false;
     }
 
     private static string QuoteArg(string arg)
@@ -558,8 +720,8 @@ public partial class MainWindow : Window
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             {
-                MessageBox.Show(this, $"渠道“{u.Name}”的 Base URL 无效：{u.BaseUrl}", "配置错误",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                SetFooter($"渠道“{u.Name}”的 Base URL 无效：{u.BaseUrl}", AmberHex);
+                AppLog.Log("保存配置失败：渠道 “" + u.Name + "” Base URL 无效：" + u.BaseUrl);
                 return;
             }
             if (url != u.BaseUrl) u.BaseUrl = url;
@@ -571,14 +733,13 @@ public partial class MainWindow : Window
             _configDirty = false;
             LoadConfigAndSeed();
             SaveStatusText.Text = "已保存 " + DateTime.Now.ToString("HH:mm:ss");
-            SaveStatusText.Foreground = GreenBrush;
-            SetFooter("配置已保存", GreenHex);
+            SaveStatusText.Foreground = BlueBrush;
+            SetFooter("配置已保存", BlueHex);
         }
         catch (Exception ex)
         {
             SetFooter("保存配置失败: " + ex.Message, RedHex);
-            MessageBox.Show(this, "保存配置失败: " + ex.Message, "保存失败",
-                MessageBoxButton.OK, MessageBoxImage.Error);
+            AppLog.Log("保存配置失败: " + ex.Message);
         }
     }
 
@@ -587,8 +748,8 @@ public partial class MainWindow : Window
         if (!int.TryParse(PortBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var newPort) ||
             newPort is < 1 or > 65535)
         {
-            MessageBox.Show(this, "端口必须是 1–65535 之间的整数。", "端口无效",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetFooter("端口必须是 1–65535 之间的整数。", RedHex);
+            AppLog.Log("端口无效：不是 1–65535 之间的整数");
             return;
         }
 
@@ -622,8 +783,8 @@ public partial class MainWindow : Window
         {
             if (warnIfOccupied)
             {
-                MessageBox.Show(this, $"端口 {newPort} 已被占用，请换一个端口，或点击“选空闲”自动选择。", "端口占用",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                SetFooter($"端口 {newPort} 已被占用，请换一个端口，或点击“选空闲”自动选择。", RedHex);
+                AppLog.Log($"端口占用：{newPort} 已被占用");
             }
             else
             {
@@ -641,7 +802,7 @@ public partial class MainWindow : Window
             _configDirty = false;
             LoadConfigAndSeed();
             SaveStatusText.Text = "已保存";
-            SaveStatusText.Foreground = GreenBrush;
+            SaveStatusText.Foreground = BlueBrush;
 
             if (ownRunning)
             {
@@ -651,7 +812,7 @@ public partial class MainWindow : Window
             {
                 _lastFailure = null;
                 await UpdateGatewayStateAsync();
-                SetFooter($"端口已保存为 {newPort}", GreenHex);
+                SetFooter($"端口已保存为 {newPort}", BlueHex);
             }
             return true;
         }
@@ -751,7 +912,7 @@ public partial class MainWindow : Window
             Available = available,
             IsCombo = isCombo,
             StatusBackground = available ? AvailableBgBrush : DisabledBgBrush,
-            StatusForeground = available ? GreenBrush : DisabledFgBrush
+            StatusForeground = available ? BlueBrush : DisabledFgBrush
         };
     }
 
@@ -918,7 +1079,7 @@ public partial class MainWindow : Window
                     UpdateModelCount();
                     ModelsEmptyText.Visibility = Visibility.Collapsed;
                     ModelsSummaryText.Text = $"网关实时清单 · 共 {Models.Count} 项";
-                    SetFooter($"模型清单已刷新，共 {Models.Count} 项", GreenHex);
+                    SetFooter($"模型清单已刷新，共 {Models.Count} 项", BlueHex);
                     return;
                 }
             }
@@ -941,7 +1102,7 @@ public partial class MainWindow : Window
         try
         {
             Clipboard.SetText(row.Id);
-            SetFooter($"已复制模型 ID：{row.Id}", GreenHex);
+            SetFooter($"已复制模型 ID：{row.Id}", BlueHex);
         }
         catch
         {
@@ -957,6 +1118,7 @@ public partial class MainWindow : Window
     {
         _keyPresent = false;
         _keyFormatValid = false;
+        _sessionPlainKey = null;
         if (File.Exists(_keysPath))
         {
             try
@@ -976,25 +1138,48 @@ public partial class MainWindow : Window
                 // Handled in UpdateKeyUi as invalid.
             }
         }
+        if (_keyPresent && _keyFormatValid && File.Exists(_keyPlainPath))
+        {
+            try
+            {
+                var plain = File.ReadAllText(_keyPlainPath, Encoding.UTF8).Trim();
+                if (!string.IsNullOrWhiteSpace(plain))
+                {
+                    _sessionPlainKey = plain;
+                }
+            }
+            catch
+            {
+                // Ignore unreadable companion file; UI falls back to hash-only view.
+            }
+        }
         UpdateKeyUi();
     }
 
     private void UpdateKeyUi()
     {
         var keyFileExists = File.Exists(_keysPath);
-        InitKeyBtn.IsEnabled = !keyFileExists;
-        InitKeyBtn.Content = keyFileExists ? "Key 已存在（不会覆盖）" : "初始化 / 生成 Key";
+        var sidecarExists = File.Exists(_keyPlainPath);
+        var canInit = !keyFileExists || !sidecarExists;
+        InitKeyBtn.IsEnabled = canInit;
+        InitKeyBtn.Content = keyFileExists ? "重新生成 Key（原 Key 将失效）" : "初始化 / 生成 Key";
 
         if (!string.IsNullOrEmpty(_sessionPlainKey))
         {
             KeyInfoText.Text = _sessionPlainKey;
-            KeyInfoText.Foreground = GreenBrush;
+            KeyInfoText.Foreground = BlueBrush;
             CopyKeyBtn.IsEnabled = true;
+        }
+        else if (_keyPresent && _keyFormatValid && sidecarExists)
+        {
+            KeyInfoText.Text = "已保存 Key 哈希 · 本会话未能读取明文文件";
+            KeyInfoText.Foreground = GrayBrush;
+            CopyKeyBtn.IsEnabled = false;
         }
         else if (_keyPresent && _keyFormatValid)
         {
-            KeyInfoText.Text = "已保存 Key 哈希 · 本次会话未生成明文\n为保护现有凭据，程序不会覆盖此 Key";
-            KeyInfoText.Foreground = GrayBrush;
+            KeyInfoText.Text = "Key 明文未保存（旧版本生成）· 点击左侧按钮可重新生成并保存明文";
+            KeyInfoText.Foreground = AmberBrush;
             CopyKeyBtn.IsEnabled = false;
         }
         else if (keyFileExists)
@@ -1015,12 +1200,10 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (File.Exists(_keysPath))
+            if (File.Exists(_keysPath) && File.Exists(_keyPlainPath))
             {
-                SetFooter("已存在 keys.json；为保护现有凭据，本次未做修改", AmberHex);
-                MessageBox.Show(this,
-                    "已存在 keys.json。初始化操作不会覆盖或重置现有凭据；原文件保持不变。",
-                    "保留现有 Key", MessageBoxButton.OK, MessageBoxImage.Information);
+                SetFooter("已存在 keys.json 与明文；为保护现有凭据，本次未做修改", AmberHex);
+                AppLog.Log("初始化跳过：已存在 keys.json，未覆盖现有凭据");
                 return;
             }
 
@@ -1047,13 +1230,27 @@ public partial class MainWindow : Window
                 File.WriteAllText(tempKeyPath,
                     JsonSerializer.Serialize(keyDoc, new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine,
                     new UTF8Encoding(false));
-                File.Move(tempKeyPath, _keysPath);
+                File.Move(tempKeyPath, _keysPath, true);
             }
             finally
             {
                 if (File.Exists(tempKeyPath))
                 {
                     try { File.Delete(tempKeyPath); } catch { }
+                }
+            }
+
+            var tempPlainPath = Path.Combine(_lfmhDir, $".keys.{Guid.NewGuid():N}.sid.tmp");
+            try
+            {
+                File.WriteAllText(tempPlainPath, rawKey, new UTF8Encoding(false));
+                File.Move(tempPlainPath, _keyPlainPath, true);
+            }
+            finally
+            {
+                if (File.Exists(tempPlainPath))
+                {
+                    try { File.Delete(tempPlainPath); } catch { }
                 }
             }
 
@@ -1081,7 +1278,7 @@ public partial class MainWindow : Window
             {
                 SetFooter(createdConfig
                     ? "已初始化配置、生成新 Key 并复制到剪贴板"
-                    : "已生成新 Key 并复制到剪贴板（旧 Key 已失效）", GreenHex);
+                    : "已生成新 Key 并复制到剪贴板（旧 Key 已失效）", BlueHex);
             }
             else
             {
@@ -1096,13 +1293,12 @@ public partial class MainWindow : Window
                 + Environment.NewLine + Environment.NewLine
                 + "若仍失败，请确认当前 Windows 账户对自己的 .lfmh 目录具有原有访问权限；不要放宽该目录的权限。";
             SetFooter("初始化失败：当前进程无法写入用户配置目录", RedHex);
-            MessageBox.Show(this, message, "初始化失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            AppLog.Log("初始化失败（UnauthorizedAccessException）：" + ex.Message);
         }
         catch (Exception ex)
         {
             SetFooter("初始化失败: " + ex.Message, RedHex);
-            MessageBox.Show(this, "初始化失败: " + ex.Message, "初始化失败",
-                MessageBoxButton.OK, MessageBoxImage.Error);
+            AppLog.Log("初始化失败: " + ex.Message);
         }
     }
 
@@ -1110,30 +1306,161 @@ public partial class MainWindow : Window
     {
         if (string.IsNullOrEmpty(_sessionPlainKey))
         {
-            SetFooter("本次会话没有明文 Key；明文只在生成时显示一次", AmberHex);
+            SetFooter("本次会话没有明文 Key；明文未保存或读取失败", AmberHex);
             return;
         }
-        try
-        {
-            Clipboard.SetText(_sessionPlainKey);
-            SetFooter("已复制 Key 到剪贴板", GreenHex);
-        }
-        catch
-        {
-            SetFooter("复制失败：剪贴板不可用", RedHex);
-        }
+        KeyInfoText.Focus();
+        KeyInfoText.SelectAll();
+        SetFooter("已全选 Key，可按 Ctrl+C 或右键复制", BlueHex);
     }
 
     private void OnCopyEndpointClick(object sender, RoutedEventArgs e)
     {
+        EndpointBoxText.Focus();
+        EndpointBoxText.SelectAll();
+        SetFooter("已全选接入地址，可按 Ctrl+C 或右键复制", BlueHex);
+    }
+
+    // ------------------------------------------------------------------
+    // Image generation (GrexLabs via local gateway)
+    // ------------------------------------------------------------------
+
+    private async void OnGenerateImageClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_sessionPlainKey))
+        {
+            SetFooter("请先初始化/加载 Key（网关鉴权），再生成图片", AmberHex);
+            ImageStatusText.Text = "请先生成或加载 Key";
+            return;
+        }
+        if (_gatewayProcess is { HasExited: false })
+        {
+            SetFooter("本地网关未运行，请先启动网关", AmberHex);
+            ImageStatusText.Text = "请先启动本地网关";
+            return;
+        }
+
+        var prompt = ImagePromptBox.Text?.Trim();
+        if (string.IsNullOrEmpty(prompt))
+        {
+            ImageStatusText.Text = "请输入提示词";
+            return;
+        }
+        if (!int.TryParse(ImageCountBox.Text, out var n) || n is < 1 or > 4)
+        {
+            ImageStatusText.Text = "张数需为 1-4";
+            return;
+        }
+        var size = string.IsNullOrWhiteSpace(ImageSizeBox.Text) ? "1024x1024" : ImageSizeBox.Text.Trim();
+
+        GenerateImageBtn.IsEnabled = false;
+        ImageStatusText.Text = "生成中…";
         try
         {
-            Clipboard.SetText(EndpointBoxText.Text);
-            SetFooter("已复制接入地址：" + EndpointBoxText.Text, GreenHex);
+            var port = ActiveGatewayPort;
+            var payload = new Dictionary<string, object>
+            {
+                ["prompt"] = prompt,
+                ["n"] = n,
+                ["size"] = size,
+                ["response_format"] = "url"
+            };
+            var json = JsonSerializer.Serialize(payload);
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/v1/images/generations");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _sessionPlainKey);
+            req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var resp = await Http.SendAsync(req);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                ImageStatusText.Text = "生成失败: HTTP " + (int)resp.StatusCode + " " + body;
+                SetFooter("生成图片失败: HTTP " + (int)resp.StatusCode, RedHex);
+                return;
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("data", out var arr) || arr.ValueKind != JsonValueKind.Array || arr.GetArrayLength() == 0)
+            {
+                ImageStatusText.Text = "未返回图片: " + body;
+                return;
+            }
+
+            var first = arr[0];
+            string? url = first.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString() : null;
+            string? b64 = first.TryGetProperty("b64_json", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
+
+            if (!string.IsNullOrEmpty(url))
+            {
+                try
+                {
+                    using var imgReq = new HttpRequestMessage(HttpMethod.Get, url);
+                    using var imgResp = await Http.SendAsync(imgReq);
+                    if (imgResp.IsSuccessStatusCode)
+                    {
+                        var bytes = await imgResp.Content.ReadAsByteArrayAsync();
+                        SetPreview(bytes);
+                    }
+                    else
+                    {
+                        ImageStatusText.Text = "图片链接可点开，但下载失败: " + url;
+                        SetFooter("已拿到图片链接但下载失败", AmberHex);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ImageStatusText.Text = "图片链接可点开，但下载失败: " + ex.Message;
+                    SetFooter("已拿到图片链接但下载失败", AmberHex);
+                }
+            }
+            else if (!string.IsNullOrEmpty(b64))
+            {
+                try
+                {
+                    SetPreview(Convert.FromBase64String(b64));
+                }
+                catch
+                {
+                    ImageStatusText.Text = "base64 图片解析失败";
+                    return;
+                }
+            }
+            else
+            {
+                ImageStatusText.Text = "未返回图片数据: " + body;
+                return;
+            }
+
+            ImageStatusText.Text = $"生成成功，共 {arr.GetArrayLength()} 张";
+            SetFooter("已生成图片", BlueHex);
+        }
+        catch (Exception ex)
+        {
+            ImageStatusText.Text = "生成失败: " + ex.Message;
+            SetFooter("生成图片失败: " + ex.Message, RedHex);
+        }
+        finally
+        {
+            GenerateImageBtn.IsEnabled = true;
+        }
+    }
+
+    private void SetPreview(byte[] bytes)
+    {
+        try
+        {
+            using var ms = new MemoryStream(bytes);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.StreamSource = ms;
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.EndInit();
+            PreviewImage.Source = bmp;
+            PreviewImage.Visibility = Visibility.Visible;
+            PreviewEmptyText.Visibility = Visibility.Collapsed;
         }
         catch
         {
-            SetFooter("复制失败：剪贴板不可用", RedHex);
+            ImageStatusText.Text = "图片数据解析失败";
         }
     }
 
@@ -1146,54 +1473,75 @@ public partial class MainWindow : Window
 
     private async void OnToggleServerClick(object sender, RoutedEventArgs e)
     {
-        if (_gatewayProcess != null)
+        if (_gatewayProcess is { HasExited: false })
         {
             await StopGatewayAsync();
             return;
         }
+        await StartGatewayAsync(manual: true);
+    }
+
+    private async Task<bool> StartGatewayAsync(bool allowPortSwitch = true, bool manual = false)
+    {
+        if (manual)
+        {
+            _autoRestartAttempts = 0;
+            _autoRestartWindowStart = default;
+        }
 
         await UpdateGatewayStateAsync();
 
-        if (_gatewayKind == GatewayKind.Lfmh)
+        if (_gatewayProcess is { HasExited: false }) return true;
+
+        if (_gatewayKind == GatewayKind.Lfmh && !_ownGatewayRunning)
         {
             SetFooter($"检测到已有 lfmh 网关在运行（端口 {_port}，非本界面启动），无法从界面停止", AmberHex);
-            return;
+            AppLog.Log($"启动请求：检测到外部 lfmh 网关（端口 {_port}）");
+            return true;
         }
+
         var occupiedPort = _port;
-        if (_gatewayKind == GatewayKind.Foreign || await IsPortListeningAsync(_port))
+        if (allowPortSwitch && (_gatewayKind == GatewayKind.Foreign || await IsPortListeningAsync(_port)))
         {
             var free = FindFreePort(_port);
             if (free == null)
             {
                 SetFooter($"端口 {_port} 被其他程序占用，且未找到其他可用端口", RedHex);
-                return;
+                AppLog.Log($"启动失败：端口 {_port} 占用且无空闲端口");
+                return false;
             }
             if (!await ApplyPortAsync(free.Value, warnIfOccupied: false))
-                return;
+                return false;
             if (_gatewayKind != GatewayKind.None)
             {
                 SetFooter($"已切换到端口 {free.Value}，但该端口状态异常，请稍后重试", RedHex);
-                return;
+                return false;
             }
             SetFooter($"端口 {occupiedPort} 被占用，已自动切换到 {free.Value}，正在启动网关…", AmberHex);
         }
+
         if (!File.Exists(_configPath))
         {
             SetFooter("未找到配置，请先点击“初始化 / 生成 Key”", AmberHex);
-            return;
+            AppLog.Log("启动失败：缺少配置文件 " + _configPath);
+            return false;
         }
-        if (!TryResolveLfmh(out var file, out var argsPrefix, out var error))
+
+        var (runtime, resolutionError) = await LfmhRuntimeResolver.ResolveAsync();
+        if (runtime == null)
         {
-            SetFooter(error, RedHex);
-            return;
+            SetFooter(resolutionError, RedHex);
+            AppLog.Log("启动失败：运行时不可用: " + resolutionError);
+            UpdateTrayState();
+            return false;
         }
 
         try
         {
             var psi = new ProcessStartInfo
             {
-                FileName = file,
-                Arguments = argsPrefix + "serve",
+                FileName = runtime.File,
+                Arguments = runtime.ArgsPrefix + "serve",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -1217,24 +1565,31 @@ public partial class MainWindow : Window
             _gatewayProcess = p;
 
             SetFooter("正在启动本地网关…", AmberHex);
+            AppLog.Log($"启动网关：{runtime.File} {runtime.ArgsPrefix}serve（端口 {_port}）");
             await UpdateGatewayStateAsync();
+            return _gatewayProcess != null && !_gatewayProcess.HasExited;
         }
         catch (Exception ex)
         {
             _gatewayProcess = null;
             _ownGatewayPort = null;
             SetFooter("启动失败: " + ex.Message, RedHex);
+            AppLog.LogException("启动网关异常", ex);
+            UpdateTrayState();
+            return false;
         }
     }
 
     private void EnqueueGatewayLog(string? line)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
+        var text = line.Trim();
         lock (_gatewayLogLock)
         {
-            _gatewayLog.Enqueue(line.Trim());
+            _gatewayLog.Enqueue(text);
             while (_gatewayLog.Count > 80) _gatewayLog.Dequeue();
         }
+        AppLog.Log("[gateway] " + text);
     }
 
     private string? GetLastGatewayLogLine()
@@ -1260,9 +1615,17 @@ public partial class MainWindow : Window
 
     private async Task StopGatewayAsync()
     {
+        _stopping = true;
+        _autoRestartInProgress = false;
+        _autoRestartAttempts = 0;
+        _autoRestartWindowStart = default;
+        _autoRestartTimer?.Stop();
+        _autoRestartTimer = null;
+
         var p = _gatewayProcess;
         _gatewayProcess = null;
         _ownGatewayPort = null;
+        _ownGatewayRunning = false;
         if (p != null)
         {
             try
@@ -1279,7 +1642,62 @@ public partial class MainWindow : Window
         _gatewayKind = GatewayKind.None;
         _lastFailure = null;
         SetFooter("本地网关已停止", StopHex);
+        UpdateTrayState();
         await UpdateGatewayStateAsync();
+        _stopping = false;
+    }
+
+    private void MaybeScheduleAutoRestart()
+    {
+        if (_exiting || _stopping || _autoRestartInProgress) return;
+
+        var now = DateTime.Now;
+        if (_autoRestartWindowStart == default || now - _autoRestartWindowStart > TimeSpan.FromMinutes(10))
+        {
+            _autoRestartWindowStart = now;
+            _autoRestartAttempts = 0;
+        }
+
+        if (_autoRestartAttempts >= 3)
+        {
+            SetFooter("网关反复退出，已停止自动重启，请查看日志后手动启动", RedHex);
+            AppLog.Log("自动重启已达到上限（3 次/10 分钟），不再自动重启");
+            UpdateTrayState();
+            return;
+        }
+
+        _autoRestartAttempts++;
+        _autoRestartInProgress = true;
+        var attempt = _autoRestartAttempts;
+        AppLog.Log($"网关异常退出，自动重启 {attempt}/3（{_lastFailure}）");
+        SetFooter($"网关异常退出，自动重启（{attempt}/3）…", AmberHex);
+        UpdateTrayState();
+
+        _autoRestartTimer?.Stop();
+        _autoRestartTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _autoRestartTimer.Tick += OnAutoRestartTimerTick;
+        _autoRestartTimer.Start();
+    }
+
+    private async void OnAutoRestartTimerTick(object? sender, EventArgs e)
+    {
+        if (_autoRestartTimer == null) return;
+        _autoRestartTimer.Stop();
+        _autoRestartTimer = null;
+        if (_exiting || _stopping) return;
+
+        try
+        {
+            await StartGatewayAsync(allowPortSwitch: false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.LogException("自动重启失败", ex);
+        }
+        finally
+        {
+            _autoRestartInProgress = false;
+        }
     }
 
     private async void OnStatusTimerTick(object? sender, EventArgs e)
@@ -1294,8 +1712,10 @@ public partial class MainWindow : Window
         _probing = true;
         try
         {
+            var wasOwn = false;
             if (_gatewayProcess != null && _gatewayProcess.HasExited)
             {
+                wasOwn = _ownGatewayRunning;
                 try { _gatewayProcess.WaitForExit(1000); } catch { }
                 var log = GetLastGatewayLogLine();
                 var code = -1;
@@ -1303,9 +1723,19 @@ public partial class MainWindow : Window
                 _gatewayProcess.Dispose();
                 _gatewayProcess = null;
                 _ownGatewayPort = null;
+                var hint = string.IsNullOrWhiteSpace(log)
+                    ? ""
+                    : log.Contains("address already in use", StringComparison.OrdinalIgnoreCase)
+                        ? "（端口可能被占用）"
+                        : log.Contains("No module named 'lfmh'", StringComparison.OrdinalIgnoreCase) ||
+                          log.Contains("No module named lfmh", StringComparison.OrdinalIgnoreCase)
+                            ? "（未安装 lfmh 网关模块）"
+                            : "";
                 _lastFailure = string.IsNullOrWhiteSpace(log)
                     ? $"网关进程已退出（退出码 {code}）"
-                    : log;
+                    : $"网关进程已退出（退出码 {code}）：{log}{hint}";
+                AppLog.Log($"网关进程退出（退出码 {code}）：{_lastFailure}");
+                if (wasOwn) _ownGatewayRunning = false;
             }
 
             var port = ActiveGatewayPort;
@@ -1313,6 +1743,8 @@ public partial class MainWindow : Window
             if (kind == GatewayKind.Lfmh) _lastFailure = null;
             _gatewayKind = kind;
             ApplyGatewayUi(kind, _gatewayProcess != null, port);
+            if (wasOwn && kind != GatewayKind.Lfmh && !_exiting && !_stopping)
+                MaybeScheduleAutoRestart();
         }
         finally
         {
@@ -1373,6 +1805,7 @@ public partial class MainWindow : Window
     {
         if (!IsInitialized) return;
 
+        _ownGatewayRunning = own;
         var failed = !own && kind == GatewayKind.None && _lastFailure != null;
         var key = $"{(int)kind}|{own}|{port}|{failed}|{_lastFailure}";
         var changed = key != _lastGatewayUiKey;
@@ -1386,7 +1819,7 @@ public partial class MainWindow : Window
                 status = "运行中";
                 sub = $"监听 127.0.0.1:{port}";
                 top = "本地服务 · 运行中";
-                color = GreenHex;
+                color = BlueHex;
             }
             else if (kind == GatewayKind.Foreign)
             {
@@ -1409,7 +1842,7 @@ public partial class MainWindow : Window
             status = "运行中";
             sub = $"检测到已有 lfmh 网关监听 #{port}（外部进程）";
             top = "本地服务 · 运行中";
-            color = GreenHex;
+            color = BlueHex;
             SetToggleButton("网关由外部启动", false, "DarkBtn");
         }
         else if (kind == GatewayKind.Foreign)
@@ -1446,7 +1879,7 @@ public partial class MainWindow : Window
         TopStatusDot.Fill = HexBrush(color);
         FooterDot.Fill = HexBrush(color);
 
-        var tintHex = color == GreenHex ? "#10241A"
+        var tintHex = color == BlueHex ? "#122033"
             : color == RedHex ? "#2A1619"
             : color == AmberHex ? "#2A2313"
             : "#16161C";
@@ -1460,9 +1893,9 @@ public partial class MainWindow : Window
         if (changed)
         {
             if (own && kind == GatewayKind.Lfmh)
-                SetFooter($"网关已启动，监听 127.0.0.1:{port}", GreenHex);
+                SetFooter($"网关已启动，监听 127.0.0.1:{port}", BlueHex);
             else if (!own && kind == GatewayKind.Lfmh)
-                SetFooter($"检测到外部 lfmh 网关正在运行（127.0.0.1:{port}）", GreenHex);
+                SetFooter($"检测到外部 lfmh 网关正在运行（127.0.0.1:{port}）", BlueHex);
             else if (!own && kind == GatewayKind.Foreign)
                 SetFooter($"端口 {port} 被其他程序占用，点击左侧“换用空闲端口启动”或手动更换端口", RedHex);
             else if (failed)
@@ -1471,6 +1904,14 @@ public partial class MainWindow : Window
                 SetFooter("本地网关已停止", StopHex);
         }
         _lastFailureShown = failed;
+        UpdateTrayState();
+
+        if (changed)
+        {
+            if (own && kind == GatewayKind.Lfmh) AppLog.Log($"网关状态：运行中（127.0.0.1:{port}）");
+            else if (failed) AppLog.Log($"网关状态：失败 - {_lastFailure}");
+            else if (kind == GatewayKind.None) AppLog.Log("网关状态：已停止");
+        }
     }
 
     private void SetToggleButton(string content, bool enabled, string styleKey)
@@ -1530,7 +1971,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnTestModelKeyDown(object sender, KeyEventArgs e)
+    private void OnTestModelKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
         if (e.Key != Key.Enter) return;
         e.Handled = true;
@@ -1592,7 +2033,7 @@ public partial class MainWindow : Window
             {
                 sb.AppendLine(Truncate(body, 4000));
             }
-            SetFooter($"路由测试成功（HTTP {(int)resp.StatusCode}，{sw.ElapsedMilliseconds} ms）", GreenHex);
+            SetFooter($"路由测试成功（HTTP {(int)resp.StatusCode}，{sw.ElapsedMilliseconds} ms）", BlueHex);
         }
         else
         {
@@ -1614,10 +2055,11 @@ public partial class MainWindow : Window
 
     private async Task TestViaCliAsync(string model)
     {
-        if (!TryResolveLfmh(out var file, out var argsPrefix, out var error))
+        var (runtime, resolutionError) = await LfmhRuntimeResolver.ResolveAsync();
+        if (runtime == null)
         {
-            TestOutputText.Text = error;
-            SetFooter(error, RedHex);
+            TestOutputText.Text = resolutionError;
+            SetFooter(resolutionError, RedHex);
             return;
         }
 
@@ -1625,8 +2067,8 @@ public partial class MainWindow : Window
 
         var psi = new ProcessStartInfo
         {
-            FileName = file,
-            Arguments = argsPrefix + "test " + QuoteArg(model),
+            FileName = runtime.File,
+            Arguments = runtime.ArgsPrefix + "test " + QuoteArg(model),
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
@@ -1685,7 +2127,7 @@ public partial class MainWindow : Window
         }
 
         if (p.ExitCode == 0)
-            SetFooter($"路由测试成功（CLI，{sw.ElapsedMilliseconds} ms）", GreenHex);
+            SetFooter($"路由测试成功（CLI，{sw.ElapsedMilliseconds} ms）", BlueHex);
         else
             SetFooter($"路由测试失败（CLI 退出码 {p.ExitCode}）", RedHex);
     }
@@ -1875,210 +2317,7 @@ public partial class MainWindow : Window
     private void OnRefreshUsageClick(object sender, RoutedEventArgs e)
     {
         RefreshUsageLogs();
-        SetFooter("用量数据已刷新", GreenHex);
-    }
-
-    // ------------------------------------------------------------------
-    // Free image generation
-    // ------------------------------------------------------------------
-
-    private async void OnGenerateImageClick(object sender, RoutedEventArgs e)
-    {
-        var prompt = ImagePromptBox.Text.Trim();
-        if (prompt.Length == 0)
-        {
-            ImageGenerationStatusText.Text = "请先输入图片描述。";
-            ImageGenerationStatusText.Foreground = AmberBrush;
-            ImagePromptBox.Focus();
-            return;
-        }
-
-        if (_generatingImage) return;
-
-        _generatingImage = true;
-        GenerateImageButton.IsEnabled = false;
-        SaveImageButton.IsEnabled = false;
-        ImageGenerationStatusText.Text = "正在生成。提示词将发送给 Pollinations，免费服务可能需要等待……";
-        ImageGenerationStatusText.Foreground = GrayBrush;
-
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-            var uri = new Uri(
-                "https://image.pollinations.ai/prompt/" + Uri.EscapeDataString(prompt) +
-                "?width=768&height=768");
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("image/*"));
-            using var response = await ImageHttp.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-
-            if (response.StatusCode == HttpStatusCode.TooManyRequests)
-            {
-                ImageGenerationStatusText.Text =
-                    "已达到免费服务的频率限制：每个 IP 约 45 秒可生成一张，请稍后再试。";
-                ImageGenerationStatusText.Foreground = AmberBrush;
-                return;
-            }
-
-            if (!response.IsSuccessStatusCode)
-            {
-                ImageGenerationStatusText.Text =
-                    $"图片服务返回错误（HTTP {(int)response.StatusCode} {response.ReasonPhrase}）。请稍后重试。";
-                ImageGenerationStatusText.Foreground = RedBrush;
-                return;
-            }
-
-            var mediaType = response.Content.Headers.ContentType?.MediaType;
-            if (mediaType == null || !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
-            {
-                ImageGenerationStatusText.Text =
-                    "图片服务未返回有效图片。免费服务可能暂时不可用，请稍后重试。";
-                ImageGenerationStatusText.Foreground = RedBrush;
-                return;
-            }
-
-            const int maximumImageSize = 25 * 1024 * 1024;
-            if (response.Content.Headers.ContentLength is > maximumImageSize)
-            {
-                ImageGenerationStatusText.Text = "返回图片文件过大，已停止加载。";
-                ImageGenerationStatusText.Foreground = RedBrush;
-                return;
-            }
-
-            await using var responseStream = await response.Content.ReadAsStreamAsync(timeout.Token);
-            using var imageBuffer = new MemoryStream();
-            var buffer = new byte[81920];
-            int bytesRead;
-            while ((bytesRead = await responseStream.ReadAsync(buffer.AsMemory(), timeout.Token)) > 0)
-            {
-                if (imageBuffer.Length + bytesRead > maximumImageSize)
-                {
-                    ImageGenerationStatusText.Text = "返回图片文件超过 25 MB，已停止加载。";
-                    ImageGenerationStatusText.Foreground = RedBrush;
-                    return;
-                }
-                await imageBuffer.WriteAsync(buffer.AsMemory(0, bytesRead), timeout.Token);
-            }
-
-            var imageBytes = imageBuffer.ToArray();
-            if (imageBytes.Length == 0)
-            {
-                ImageGenerationStatusText.Text = "图片服务返回了空文件，请稍后重试。";
-                ImageGenerationStatusText.Foreground = RedBrush;
-                return;
-            }
-
-            var bitmap = new BitmapImage();
-            using (var stream = new MemoryStream(imageBytes, writable: false))
-            {
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.StreamSource = stream;
-                bitmap.EndInit();
-                bitmap.Freeze();
-            }
-
-            _generatedImageBytes = imageBytes;
-            _generatedImageContentType = mediaType;
-            GeneratedImage.Source = bitmap;
-            ImagePlaceholderText.Visibility = Visibility.Collapsed;
-            SaveImageButton.IsEnabled = true;
-            ImageGenerationStatusText.Text =
-                $"生成完成 · {bitmap.PixelWidth} × {bitmap.PixelHeight} · 选择“另存为图片”保存到本机";
-            ImageGenerationStatusText.Foreground = GreenBrush;
-            SetFooter("免费图片已生成；图片仅保留在当前会话中", GreenHex);
-        }
-        catch (TaskCanceledException)
-        {
-            ImageGenerationStatusText.Text = "图片请求超时或已取消，请检查网络后稍后重试。";
-            ImageGenerationStatusText.Foreground = RedBrush;
-        }
-        catch (HttpRequestException ex)
-        {
-            ImageGenerationStatusText.Text = "无法连接 Pollinations 图片服务：" + TrimForHint(ex.Message);
-            ImageGenerationStatusText.Foreground = RedBrush;
-        }
-        catch (NotSupportedException ex)
-        {
-            ImageGenerationStatusText.Text = "收到的图片格式无法显示：" + TrimForHint(ex.Message);
-            ImageGenerationStatusText.Foreground = RedBrush;
-        }
-        catch (IOException ex)
-        {
-            ImageGenerationStatusText.Text = "读取图片响应失败：" + TrimForHint(ex.Message);
-            ImageGenerationStatusText.Foreground = RedBrush;
-        }
-        catch (FormatException ex)
-        {
-            ImageGenerationStatusText.Text = "图片响应格式无效：" + TrimForHint(ex.Message);
-            ImageGenerationStatusText.Foreground = RedBrush;
-        }
-        finally
-        {
-            _generatingImage = false;
-            GenerateImageButton.IsEnabled = true;
-            SaveImageButton.IsEnabled = _generatedImageBytes is { Length: > 0 };
-        }
-    }
-
-    private void OnSaveImageClick(object sender, RoutedEventArgs e)
-    {
-        if (_generatedImageBytes is not { Length: > 0 } imageBytes) return;
-
-        var extension = _generatedImageContentType?.ToLowerInvariant() switch
-        {
-            "image/png" => ".png",
-            "image/webp" => ".webp",
-            "image/jpeg" => ".jpg",
-            _ => ".img"
-        };
-        var filter = extension switch
-        {
-            ".png" => "PNG 图片 (*.png)|*.png",
-            ".webp" => "WebP 图片 (*.webp)|*.webp",
-            ".jpg" => "JPEG 图片 (*.jpg)|*.jpg",
-            _ => "图片文件 (*.*)|*.*"
-        };
-
-        var dialog = new SaveFileDialog
-        {
-            Title = "保存生成的图片",
-            FileName = "lfmh-image-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + extension,
-            DefaultExt = extension,
-            Filter = filter,
-            AddExtension = true
-        };
-        if (dialog.ShowDialog(this) != true) return;
-
-        try
-        {
-            File.WriteAllBytes(dialog.FileName, imageBytes);
-            ImageGenerationStatusText.Text = "图片已保存到：" + dialog.FileName;
-            ImageGenerationStatusText.Foreground = GreenBrush;
-            SetFooter("图片已保存到本机", GreenHex);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            ImageGenerationStatusText.Text = "保存图片失败：" + TrimForHint(ex.Message);
-            ImageGenerationStatusText.Foreground = RedBrush;
-        }
-    }
-
-    private void OnImageProviderLinkClick(object sender, RequestNavigateEventArgs e)
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
-        }
-        catch (InvalidOperationException ex)
-        {
-            SetFooter("无法打开 Pollinations 官网：" + ex.Message, RedHex);
-        }
-        catch (System.ComponentModel.Win32Exception ex)
-        {
-            SetFooter("无法打开 Pollinations 官网：" + ex.Message, RedHex);
-        }
-        e.Handled = true;
+        SetFooter("用量数据已刷新", BlueHex);
     }
 
     // ------------------------------------------------------------------
@@ -2097,7 +2336,6 @@ public partial class MainWindow : Window
         OverviewScroll.Visibility = view == "overview" ? Visibility.Visible : Visibility.Collapsed;
         ModelsPanel.Visibility = view == "models" ? Visibility.Visible : Visibility.Collapsed;
         TestPanel.Visibility = view == "test" ? Visibility.Visible : Visibility.Collapsed;
-        ImagePanel.Visibility = view == "image" ? Visibility.Visible : Visibility.Collapsed;
         UpstreamsPanel.Visibility = view == "upstreams" ? Visibility.Visible : Visibility.Collapsed;
         UsagePanel.Visibility = view == "usage" ? Visibility.Visible : Visibility.Collapsed;
 
@@ -2112,11 +2350,6 @@ public partial class MainWindow : Window
                 BreadcrumbText.Text = "工作空间 › 路由测试";
                 ViewTitleText.Text = "路由测试";
                 ViewSubtitleText.Text = "发送一次最小请求，验证本地网关或上游路由链路。";
-                break;
-            case "image":
-                BreadcrumbText.Text = "工作空间 › 图片生成";
-                ViewTitleText.Text = "图片生成";
-                ViewSubtitleText.Text = "使用 Pollinations 免费 Sana 模型生成图片；无需 API Key。";
                 break;
             case "upstreams":
                 BreadcrumbText.Text = "工作空间 › 上游开关";
@@ -2160,7 +2393,7 @@ public partial class MainWindow : Window
         try
         {
             Clipboard.SetText(text);
-            SetFooter("已复制测试输出到剪贴板", GreenHex);
+            SetFooter("已复制测试输出到剪贴板", BlueHex);
         }
         catch
         {
@@ -2172,10 +2405,9 @@ public partial class MainWindow : Window
     {
         if (_configDirty)
         {
-            var result = MessageBox.Show(this,
-                "有未保存的上游配置更改，刷新将丢弃这些更改，是否继续？",
-                "刷新状态", MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (result != MessageBoxResult.Yes) return;
+            SetFooter("有未保存的上游配置更改，刷新将丢弃这些更改，已取消刷新", AmberHex);
+            AppLog.Log("刷新状态：因存在未保存的上游配置更改，用户取消");
+            return;
         }
 
         var btn = sender as Button;
@@ -2189,7 +2421,7 @@ public partial class MainWindow : Window
             if (_gatewayKind == GatewayKind.Lfmh && !string.IsNullOrEmpty(_sessionPlainKey))
                 await FetchModelsFromGatewayAsync();
 
-            SetFooter("状态已更新", GreenHex);
+            SetFooter("状态已更新", BlueHex);
         }
         finally
         {
@@ -2270,8 +2502,8 @@ public sealed class ModelRow
     public string Status { get; set; } = "";
     public bool Available { get; set; }
     public bool IsCombo { get; set; }
-    public Brush StatusBackground { get; set; } = Brushes.Transparent;
-    public Brush StatusForeground { get; set; } = Brushes.White;
+    public MediaBrush StatusBackground { get; set; } = Brushes.Transparent;
+    public MediaBrush StatusForeground { get; set; } = Brushes.White;
 }
 
 public sealed class UsageRow
